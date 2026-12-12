@@ -3,23 +3,19 @@
 # Every 6 hours (or on demand) upstream main is merged into this fork's main.
 #  - Clean merge and all checks pass  -> pushed to main -> fork-deploy.yml
 #    publishes a new image.
-#  - Conflicts, or checks fail after merging -> Claude resolves/fixes the merge
-#    in CI, keeping both upstream's changes and the fork features listed in
-#    .github/fork/CUSTOMIZATIONS.md, and must get .github/fork/verify.sh green.
-#    If it does, the merge is pushed and deployed like any other.
-#  - Still failing -> the work-in-progress merge is pushed to a sync/upstream-*
-#    branch, a pull request is opened for you, and this run fails (GitHub
-#    emails you). main and the deployed image are left untouched.
+#  - Conflicts, or checks fail after merging -> the work-in-progress merge is
+#    pushed to a sync/upstream-* branch, a pull request is opened for you, and
+#    this run fails (GitHub emails you). main and the deployed image are left
+#    untouched.
 #
 # Required repository secrets:
 #   SYNC_TOKEN               Fine-grained PAT for this repo with
 #                            "Contents: read and write" and
-#                            "Workflows: read and write". Needed because
-#                            upstream merges can touch .github/workflows and
-#                            because pushes made with GITHUB_TOKEN would not
-#                            trigger the deploy workflow.
-#   CLAUDE_CODE_OAUTH_TOKEN  From `claude setup-token` (uses your Claude plan),
-#     or ANTHROPIC_API_KEY   an API key from console.anthropic.com.
+#                            "Workflows: read and write" and
+#                            "Pull requests: read and write". Needed because
+#                            upstream merges can touch .github/workflows,
+#                            pushes made with GITHUB_TOKEN would not trigger
+#                            the deploy workflow, and the fallback opens a PR.
 name: "Fork: sync upstream"
 
 on:
@@ -71,15 +67,10 @@ jobs:
       - name: Check secrets
         env:
           SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
           if [ -z "$SYNC_TOKEN" ]; then
             echo "::error::Missing secret SYNC_TOKEN (see the header of this workflow)."
             exit 1
-          fi
-          if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] && [ -z "$ANTHROPIC_API_KEY" ]; then
-            echo "::warning::No CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY: conflicts will be handed to you as a pull request instead of resolved by Claude."
           fi
 
       - uses: actions/checkout@v7
@@ -132,7 +123,7 @@ jobs:
         run: |
           git show HEAD:.github/fork/install-python-deps.sh > "$RUNNER_TEMP/install-python-deps.sh"
           bash "$RUNNER_TEMP/install-python-deps.sh" \
-            || echo "::warning::Dependency install failed (pyproject may be conflicted); Claude will retry it."
+            || echo "::warning::Dependency install failed (pyproject may be conflicted); the merge will be handed over for manual resolution."
 
       - name: Prepare /data
         if: steps.merge.outputs.state != 'up-to-date'
@@ -147,15 +138,12 @@ jobs:
           set -o pipefail
           .github/fork/verify.sh all 2>&1 | tee "$RUNNER_TEMP/verify.log"
 
-      - name: Prepare Claude context
-        id: claude_ctx
+      - name: Prepare handoff context
+        id: handoff_ctx
         if: >-
           steps.merge.outputs.state == 'conflict' ||
           steps.verify_clean.outcome == 'failure'
-        env:
-          HAS_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' || secrets.ANTHROPIC_API_KEY != '' }}
         run: |
-          echo "enabled=$HAS_CLAUDE" >> "$GITHUB_OUTPUT"
           if [ -s "$RUNNER_TEMP/conflicts.txt" ]; then
             {
               echo "The merge stopped with conflicts in these files:"
@@ -164,19 +152,15 @@ jobs:
           else
             {
               echo "The merge applied without textual conflicts, but .github/fork/verify.sh failed."
-              echo "The last 150 lines of its output are in $RUNNER_TEMP/verify-tail.log"
+              echo "The last 150 lines of its output follow:"
             } > "$RUNNER_TEMP/situation.md"
             tail -n 150 "$RUNNER_TEMP/verify.log" > "$RUNNER_TEMP/verify-tail.log" || true
+            cat "$RUNNER_TEMP/verify-tail.log" >> "$RUNNER_TEMP/situation.md"
           fi
-          {
-            echo 'situation<<EOF'
-            cat "$RUNNER_TEMP/situation.md"
-            echo 'EOF'
-          } >> "$GITHUB_OUTPUT"
 
       - name: Claude resolves the merge
         id: claude
-        if: steps.claude_ctx.outputs.enabled == 'true'
+        if: false
         continue-on-error: true
         uses: anthropics/claude-code-action@v1
         with:
@@ -231,7 +215,7 @@ jobs:
 
       - name: Verify after Claude
         id: verify_claude
-        if: steps.claude_ctx.outputs.enabled == 'true'
+        if: false
         continue-on-error: true
         run: |
           set -o pipefail
@@ -249,33 +233,22 @@ jobs:
         id: push
         if: >-
           steps.merge.outputs.state != 'up-to-date' &&
-          (steps.verify_clean.outcome == 'success' || steps.verify_claude.outcome == 'success')
+          steps.verify_clean.outcome == 'success'
         env:
           UPSTREAM_SHA: ${{ steps.merge.outputs.upstream_sha }}
-          RESOLVED_BY_CLAUDE: ${{ steps.verify_claude.outcome == 'success' }}
           SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
         run: |
-          # The Claude step may have changed git auth; push with SYNC_TOKEN so
-          # workflow-file changes are allowed and the deploy workflow triggers.
           git config --unset-all http.https://github.com/.extraheader || true
           git remote set-url origin "https://x-access-token:${SYNC_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
             git add -A
-            {
-              echo "Merge upstream Dispatcharr $UPSTREAM_BRANCH (${UPSTREAM_SHA::7})"
-              if [ "$RESOLVED_BY_CLAUDE" = "true" ]; then
-                echo
-                echo "Conflicts/breakage resolved by Claude in CI (run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
-                [ -s "$RUNNER_TEMP/claude-summary.md" ] && { echo; cat "$RUNNER_TEMP/claude-summary.md"; }
-              fi
-            } > "$RUNNER_TEMP/commit-msg.txt"
+            echo "Merge upstream Dispatcharr $UPSTREAM_BRANCH (${UPSTREAM_SHA::7})" > "$RUNNER_TEMP/commit-msg.txt"
             git commit -F "$RUNNER_TEMP/commit-msg.txt"
           fi
           git merge-base --is-ancestor "$UPSTREAM_SHA" HEAD || { echo "::error::Upstream commit missing from result"; exit 1; }
           git push origin HEAD:main
           {
             echo "### Merged upstream ${UPSTREAM_SHA::7} into main"
-            [ "$RESOLVED_BY_CLAUDE" = "true" ] && [ -s "$RUNNER_TEMP/claude-summary.md" ] && cat "$RUNNER_TEMP/claude-summary.md"
             echo
             echo "The deploy workflow will now publish a new image."
           } >> "$GITHUB_STEP_SUMMARY"
@@ -285,12 +258,10 @@ jobs:
           steps.merge.outputs.state != 'up-to-date' &&
           steps.push.outcome != 'success'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
           UPSTREAM_SHORT: ${{ steps.merge.outputs.upstream_short }}
           SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
         run: |
-          # The Claude step may have changed git auth; push with SYNC_TOKEN so
-          # workflow-file changes are allowed and the deploy workflow triggers.
           git config --unset-all http.https://github.com/.extraheader || true
           git remote set-url origin "https://x-access-token:${SYNC_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           branch="sync/upstream-$UPSTREAM_SHORT"
@@ -304,15 +275,12 @@ jobs:
             echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo
             cat "$RUNNER_TEMP/situation.md" 2>/dev/null || true
-            if [ -s "$RUNNER_TEMP/claude-summary.md" ]; then
-              echo; echo "### Claude's notes"; cat "$RUNNER_TEMP/claude-summary.md"
-            fi
             echo
             echo "This branch may contain conflict markers. Fix it, then merge this PR; the deploy workflow publishes the image."
           } > "$body"
           gh pr create --base main --head "$branch" \
             --title "Upstream sync $UPSTREAM_SHORT needs attention" --body-file "$body" \
             || gh pr edit "$branch" --body-file "$body" \
-            || echo "::warning::Could not open a PR (allow Actions to create PRs in Settings > Actions > General)."
+            || echo "::warning::Could not open or update a PR; verify SYNC_TOKEN has Pull requests: write access."
           echo "::error::Upstream merge needs manual attention: branch $branch"
           exit 1
