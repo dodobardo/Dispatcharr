@@ -61,3 +61,8 @@ ports of the same provider) next to its primary `server_url`.
 `.github/workflows/fork-*.yml` and `.github/fork/` are fork-only. Upstream
 workflows are disabled in the repository's Actions settings, not deleted, so
 upstream merges never conflict on them.
+
+`verify.sh` checks for missing migrations only in the apps listed in its
+`fork_model_apps`; add an app there when a fork feature changes its models.
+`install-ffmpeg.sh` puts the published image's own ffmpeg on the runner, since
+the backend tests assert what that build supports.

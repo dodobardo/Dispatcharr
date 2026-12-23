@@ -56,6 +56,10 @@ jobs:
       - name: Install Python dependencies
         run: .github/fork/install-python-deps.sh
 
+      - name: Install ffmpeg
+        # The proxy's fMP4 remux refuses to start (and its tests fail) without it.
+        run: .github/fork/install-ffmpeg.sh
+
       - name: Prepare /data
         # Like the app container, several tests read and write under /data.
         run: sudo mkdir -p /data && sudo chown "$(id -u):$(id -g)" /data

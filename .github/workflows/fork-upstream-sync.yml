@@ -125,6 +125,11 @@ jobs:
           bash "$RUNNER_TEMP/install-python-deps.sh" \
             || echo "::warning::Dependency install failed (pyproject may be conflicted); the merge will be handed over for manual resolution."
 
+      - name: Install ffmpeg
+        if: steps.merge.outputs.state != 'up-to-date'
+        # The proxy's fMP4 remux refuses to start (and its tests fail) without it.
+        run: .github/fork/install-ffmpeg.sh
+
       - name: Prepare /data
         if: steps.merge.outputs.state != 'up-to-date'
         # Like the app container, several tests read and write under /data.

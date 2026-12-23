@@ -88,9 +88,4 @@ class PluginManifestMessageDismissal(models.Model):
         constraints = [
             models.UniqueConstraint(fields=["user", "message_id"], name="unique_plugin_message_dismissal"),
         ]
-        indexes = [
-            models.Index(
-                fields=["user", "message_id"],
-                name="plugins_pm_user_id_8f5f4f_idx",
-            ),
-        ]
+        indexes = [models.Index(fields=["user", "message_id"])]
