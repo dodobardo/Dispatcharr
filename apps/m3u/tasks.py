@@ -42,6 +42,7 @@ from core.utils import send_websocket_update
 from apps.m3u.credentials import get_transformed_credentials
 from apps.m3u.server_urls import get_account_server_urls, make_stream_url_canonicalizer
 from .utils import (
+    UNUSABLE_M3U_HASH_KEY_MESSAGE,
     convert_js_numbered_backreferences,
     normalize_stream_url,
     parse_is_adult,
@@ -1176,6 +1177,7 @@ def _parse_batch_stream_counts(result):
         return 0, 0, 0
 
 
+<<<<<<< HEAD
 def process_xc_category_direct(account_id, batch, groups, hash_keys):
     from django.db import connections
 
@@ -1378,6 +1380,8 @@ def process_xc_category_direct(account_id, batch, groups, hash_keys):
     return retval
 
 
+=======
+>>>>>>> 58da2fdfdfcff46df6f2b20e2a794e697c4b5c57
 def process_m3u_batch_direct(account_id, batch, groups, hash_keys, compiled_filters=None):
     """Processes a batch of M3U streams using bulk operations with thread-safe DB connections.
 
@@ -1519,13 +1523,22 @@ def process_m3u_batch_direct(account_id, batch, groups, hash_keys, compiled_filt
     existing_streams = {
         s.stream_hash: s
         for s in Stream.objects.filter(stream_hash__in=stream_hashes.keys()).select_related('m3u_account').only(
-            'id', 'stream_hash', 'name', 'url', 'logo_url', 'tvg_id', 'custom_properties', 'last_seen', 'updated_at', 'm3u_account', 'stream_id', 'stream_chno', 'channel_group_id', 'is_catchup', 'catchup_days', 'is_radio'
+            'id', 'stream_hash', 'name', 'url', 'logo_url', 'tvg_id', 'custom_properties', 'last_seen', 'updated_at', 'm3u_account', 'm3u_account__is_active', 'stream_id', 'stream_chno', 'channel_group_id', 'is_catchup', 'catchup_days', 'is_radio', 'is_adult'
         )
     }
+
+    ids_from_disabled_accounts = []
 
     for stream_hash, stream_props in stream_hashes.items():
         if stream_hash in existing_streams:
             obj = existing_streams[stream_hash]
+            # A shared stream keeps the account that imported it first. If that
+            # account is disabled, the one being refreshed takes it over.
+            if (
+                obj.m3u_account_id not in (None, account.id)
+                and not obj.m3u_account.is_active
+            ):
+                ids_from_disabled_accounts.append(obj.id)
             # Optimized field comparison
             changed = (
                 obj.name != stream_props["name"] or
@@ -1577,6 +1590,10 @@ def process_m3u_batch_direct(account_id, batch, groups, hash_keys, compiled_filt
             _bulk_update_stream_refresh_batches(
                 streams_to_update, streams_to_touch, batch_size=200,
             )
+            if ids_from_disabled_accounts:
+                Stream.objects.filter(id__in=ids_from_disabled_accounts).update(
+                    m3u_account=account, updated_at=timezone.now()
+                )
     except Exception as e:
         # The batch rolled back, so none of its streams got a fresh last_seen;
         # the refresh must not treat it as processed.
@@ -2273,6 +2290,7 @@ def sync_auto_channels(account_id, scan_start_time=None):
         Stream,
         ChannelStream,
     )
+    from apps.channels.epg_matching import preferred_epg_by_tvg_id
     from apps.channels.tasks import validate_logo_url
     from apps.epg.models import EPGData
     from django.utils import timezone
@@ -2630,7 +2648,7 @@ def sync_auto_channels(account_id, scan_start_time=None):
                         and custom_epg_source.source_type != "dummy"
                     ):
                         epg_q = epg_q.filter(epg_source=custom_epg_source)
-                    epg_cache_by_tvg_id = {d.tvg_id: d for d in epg_q}
+                    epg_cache_by_tvg_id = preferred_epg_by_tvg_id(epg_q)
 
             def _resolve_logo_for_stream(stream):
                 """Return a Logo for stream.logo_url, creating it once if needed.
@@ -3680,6 +3698,25 @@ def _refresh_single_m3u_account_impl(account_id, continuation=None):
         if continuation is not None and account.account_type == M3UAccount.Types.XC:
             continuation["profiles"] = True
 
+        # Use this account's own hash key override when set, otherwise fall
+        # back to the global M3U Hash Key setting.
+        hash_keys = account.get_effective_hash_keys()
+        if not hash_keys:
+            logger.error(
+                "Refusing M3U refresh for account %s: %s",
+                account_id,
+                UNUSABLE_M3U_HASH_KEY_MESSAGE,
+            )
+            _set_m3u_account_status(
+                account_id,
+                M3UAccount.Status.ERROR,
+                UNUSABLE_M3U_HASH_KEY_MESSAGE,
+                account_name=account.name,
+                notify_error=True,
+                ws_error=UNUSABLE_M3U_HASH_KEY_MESSAGE,
+            )
+            return "Failed to update m3u account, M3U Hash Key is unusable"
+
         # Set status to fetching and replace stale completion messages.
         _set_m3u_account_status(
             account_id,
@@ -3856,10 +3893,6 @@ def _refresh_single_m3u_account_impl(account_id, continuation=None):
                 ws_error=error_msg,
             )
         return "Failed to update m3u account, no data available"
-
-    # Use this account's own hash key override when set, otherwise fall
-    # back to the global M3U Hash Key setting.
-    hash_keys = account.get_effective_hash_keys()
 
     existing_groups = {
         group.name: group.id
